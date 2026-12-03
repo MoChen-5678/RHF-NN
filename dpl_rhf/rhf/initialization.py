@@ -4,6 +4,8 @@ import math
 
 import numpy as np
 
+_trapezoid = getattr(np, "trapezoid", None) or np.trapz
+
 from dpl_rhf.rhf.parameters import RHFParameters
 
 
@@ -94,7 +96,7 @@ def independent_rhf_orbital_data(
             q = (r / oscillator_length) ** 2
             radial = _generalized_laguerre(principal - 1, angular + 0.5, q)
             large = r ** (angular + 1) * np.exp(-0.5 * q) * radial
-            large /= np.sqrt(np.trapezoid(large * large, r))
+            large /= np.sqrt(_trapezoid(large * large, r))
             records.append(
                 (species, sign, name, kappa, angular, principal, occupation, degeneracy, large)
             )
@@ -129,7 +131,7 @@ def independent_rhf_orbital_data(
         small = (derivative + record[3] * large / r) / (
             epsilon_initial / params.hbar_c - vms
         )
-        norm = np.sqrt(np.trapezoid(large * large + small * small, r))
+        norm = np.sqrt(_trapezoid(large * large + small * small, r))
         large /= norm
         initial_small.append(small / norm)
 

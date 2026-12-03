@@ -6,11 +6,12 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 
 import numpy as np
 
 from dpl_rhf.backends.base import NucleusCase
-from dpl_rhf.io.outputs import write_json
+from dpl_rhf.io.outputs import write_history, write_json
 from dpl_rhf.legacy.dpl_rmf_core import RHFCore
 from dpl_rhf.rhf.parameters import rhf_parameters
 
@@ -19,18 +20,45 @@ R_COMPONENTS = ("GG", "GF", "FG", "FF")
 
 
 def _run_core(case: NucleusCase, core_dir: str | None, tolerance: float, limit: int):
+    start = time.perf_counter()
     core = RHFCore(core_dir)
     core.init(case.model, case.z, case.n, case.a)
+    initialization_seconds = time.perf_counter() - start
     history = []
     for iteration in range(1, limit + 1):
+        step_start = time.perf_counter()
         residual = core.step()
-        history.append({"iteration": iteration, "residual": residual})
+        energy = core.energy()
+        history.append({"iteration": iteration, "residual": residual,
+                        "energy_per_a_no_com_mev": energy.e_per_A_no_com,
+                        "energy_total_no_com_mev": energy.e_total_no_com,
+                        "iteration_seconds": time.perf_counter() - step_start,
+                        "elapsed_seconds": time.perf_counter() - start,
+                        "initialization_seconds": initialization_seconds})
         if iteration >= 5 and abs(residual) <= tolerance:
             break
     return core, history
 
 
-def _dpl_levels(result_dir: Path) -> list[dict[str, float | int | str]]:
+def select_occupied_levels(hamiltonian: np.ndarray, factors: np.ndarray,
+                           occupations: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Rotation-invariant choice of the eigenstates belonging to the occupied space.
+
+    The block density depends on the occupied columns of ``factors`` only
+    through their span (Q -> QU leaves it unchanged), so each eigenvector u_i
+    of h is weighted by w_i = ||Q_occ^T u_i||^2.  The n_occ largest weights
+    are selected and returned in ascending energy, ready to be labelled by
+    increasing principal number.  Returns (energies, weights, chosen indices,
+    all weights).
+    """
+    eigenvalues, eigenvectors = np.linalg.eigh(0.5 * (hamiltonian + hamiltonian.T))
+    occupied = factors[:, occupations > 0.0]
+    weights = np.sum((occupied.T @ eigenvectors) ** 2, axis=0)
+    chosen = np.sort(np.argsort(weights)[::-1][: occupied.shape[1]])
+    return eigenvalues[chosen], weights[chosen], chosen, weights
+
+
+def _dpl_levels(result_dir: Path, method: str = "occupied_weight") -> list[dict[str, float | int | str]]:
     factors = np.load(result_dir / "density_matrix_factors.npz")
     matrices = np.load(result_dir / "nonlocal_hamiltonians.npz")
     rows = []
@@ -43,6 +71,23 @@ def _dpl_levels(result_dir: Path) -> list[dict[str, float | int | str]]:
         occupations = factors[f"{prefix}_occupations"]
         radial = factors[f"{prefix}_factors"]
         matrix = matrices[f"h_total_{species}_kappa_{kappa:+d}"]
+        if method == "occupied_weight":
+            energies, weights, chosen, all_weights = select_occupied_levels(matrix, radial, occupations)
+            unselected = np.ones(all_weights.size, dtype=bool)
+            unselected[chosen] = False
+            max_unselected = float(all_weights[unselected].max()) if unselected.any() else 0.0
+            occupied_principals = np.sort(principals[occupations > 0.0])
+            occupied_values = np.sort(occupations[occupations > 0.0])[::-1]
+            for principal, occupation, energy, weight in zip(
+                    occupied_principals, occupied_values, energies, weights):
+                rows.append({
+                    "species": species, "kappa": kappa, "principal": int(principal),
+                    "occupation": float(occupation), "dpl_energy_mev": float(energy),
+                    "occupied_weight": float(weight),
+                    "max_unselected_weight": max_unselected,
+                })
+            continue
+        # Legacy column-by-column matching (depends on the gauge of Q).
         eigenvalues, eigenvectors = np.linalg.eigh(matrix)
         ranking = np.argsort(np.abs(eigenvectors.T @ radial), axis=0)[::-1]
         used: set[int] = set()
@@ -294,7 +339,7 @@ def _plot_local(result_dir: Path, out: Path, core: RHFCore, case: NucleusCase) -
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Final neural PKA1 RHF versus Core-1204 comparison")
+    parser = argparse.ArgumentParser(description="Final neural RHF versus Core-1204 comparison")
     parser.add_argument("--result-dir", required=True)
     parser.add_argument("--z", type=int, required=True)
     parser.add_argument("--n", type=int, required=True)
@@ -306,9 +351,18 @@ def main() -> None:
     args = parser.parse_args()
     result_dir, out = Path(args.result_dir), Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    case = NucleusCase("PKA1", args.z, args.n, args.a)
     summary = json.loads((result_dir / "summary.json").read_text(encoding="utf-8"))
+    model = summary["functional"].upper()
+    if model not in {"PKA1", "PKO2"}:
+        raise ValueError(f"unsupported reference functional: {model}")
+    if args.a != args.z + args.n or any(summary["nucleus"][key] != value
+            for key, value in (("z", args.z), ("n", args.n), ("a", args.a))):
+        raise ValueError("reference nucleus must match the saved neural result")
+    if args.max_iterations < 5 or not np.isfinite(args.tolerance) or args.tolerance <= 0:
+        raise ValueError("reference requires a positive tolerance and at least five iterations")
+    case = NucleusCase(model, args.z, args.n, args.a)
     core, history = _run_core(case, args.core_dir, args.tolerance, args.max_iterations)
+    write_history(out / "core_history.csv", history)
     energy = core.energy()
     local_metrics = _plot_local(result_dir, out, core, case)
     waves = core.wavefunctions()
@@ -323,13 +377,16 @@ def main() -> None:
             row["delta_mev"] = float(row["dpl_energy_mev"]) - core_levels[key]
             matched.append(row)
     with (out / "single_particle_levels.csv").open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=["species", "kappa", "principal", "occupation", "dpl_energy_mev", "core_energy_mev", "delta_mev"])
+        writer = csv.DictWriter(handle, fieldnames=["species", "kappa", "principal", "occupation", "dpl_energy_mev", "core_energy_mev", "delta_mev", "occupied_weight", "max_unselected_weight"])
         writer.writeheader(); writer.writerows(matched)
     differences = np.asarray([float(row["delta_mev"]) for row in matched])
     comparison = {
-        "case": {"model": "PKA1", "z": args.z, "n": args.n, "a": args.a},
+        "case": {"model": model, "z": args.z, "n": args.n, "a": args.a},
         "core_iterations": len(history),
         "core_final_residual": history[-1]["residual"],
+        "core_converged": abs(history[-1]["residual"]) <= args.tolerance,
+        "core_solve_seconds": history[-1]["elapsed_seconds"],
+        "core_initialization_seconds": history[-1]["initialization_seconds"],
         "dpl": {
             "energy_total_no_com_mev": summary["energy_total_no_com_mev"],
             "energy_per_a_no_com_mev": summary["energy_per_a_no_com_mev"],
@@ -347,7 +404,7 @@ def main() -> None:
             "local_direct_rearrangement": local_metrics,
             "nonlocal_density_R": nonlocal_density_metrics,
         },
-        "warning": "PKA1 Fock is nonlocal. S+/-V compares h_D including all rearrangement; h_E input is compared separately through the four R(r,r') nonlocal-density components for every species/kappa block.",
+        "warning": "RHF Fock is nonlocal. S+/-V compares h_D including all rearrangement; h_E input is compared separately through the four R(r,r') nonlocal-density components for every species/kappa block.",
     }
     write_json(out / "detailed_comparison.json", comparison)
     np.savez_compressed(out / "core1204_scf_profiles.npz", r=core.r, stack=core.local_stack(), **core.fields(), **core.densities())

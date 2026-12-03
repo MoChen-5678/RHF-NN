@@ -55,14 +55,23 @@ class DensityMatrixRHFBackend:
         device: torch.device,
         derivative_order: int = 7,
         params: RHFParameters | None = None,
+        mesh_spacing: float = 0.1,
+        box_radius: float = 20.0,
     ):
         if case.model.upper() not in {"PKO2", "PKA1"}:
             raise ValueError("the density-matrix RHF backend supports PKO2 and PKA1")
+        points = int(round(box_radius / mesh_spacing)) + 1
+        if abs((points - 1) * mesh_spacing - box_radius) > 1e-9 or points % 2 == 0:
+            # Simpson quadrature needs an odd number of equally spaced nodes.
+            raise ValueError("box_radius / mesh_spacing must be an even integer")
         self.case = case
         self.device = device
         self.params = params or rhf_parameters(case.model)
-        self.r = np.arange(201, dtype=np.float64) * 0.1
-        self.r[0] = 0.001
+        self.mesh_spacing = float(mesh_spacing)
+        self.box_radius = float(box_radius)
+        self.r = np.arange(points, dtype=np.float64) * mesh_spacing
+        # Regularized origin node (0.001 fm on the reference 0.1 fm mesh).
+        self.r[0] = 0.01 * mesh_spacing
         r_tensor = torch.as_tensor(self.r, dtype=torch.float64, device=device)
         orbital_data, self.orbital_metadata = independent_rhf_orbital_data(
             case.z, case.n, self.r, self.params

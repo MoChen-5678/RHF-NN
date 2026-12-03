@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 
 import torch
 
@@ -9,9 +10,37 @@ from dpl_rhf.rhf.backend import DensityMatrixRHFBackend
 from dpl_rhf.rhf.trainer import RHFTrainingConfig, train_rhf
 
 
+def _positive_float(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result) or result <= 0.0:
+        raise argparse.ArgumentTypeError("must be finite and positive")
+    return result
+
+
+def _nonnegative_float(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise argparse.ArgumentTypeError("must be finite and nonnegative")
+    return result
+
+
+def _positive_int(value: str) -> int:
+    result = int(value)
+    if result < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return result
+
+
+def _nonnegative_int(value: str) -> int:
+    result = int(value)
+    if result < 0:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer")
+    return result
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Train the strict h_kin+h_D+h_E density-matrix PKO2/PKA1 RHF solver"
+        description="Train the orbital-factor PKO2/PKA1 RHF energy solver until Sigma +/- fields stabilize"
     )
     parser.add_argument(
         "--solver", choices=["density-matrix"], default="density-matrix"
@@ -20,21 +49,38 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--z", type=int, default=8)
     parser.add_argument("--n", type=int, default=8)
     parser.add_argument("--a", type=int, default=None)
-    parser.add_argument("--epochs", type=int, default=500)
+    parser.add_argument("--epochs", type=_nonnegative_int, default=10000,
+                        help="safety cap on optimizer updates; reaching it does not imply convergence")
+    parser.add_argument("--converge-sigma-kev", type=_positive_float, default=10.0,
+                        help="strict maximum change of all internal n/p Sigma +/- fields over the window, in keV")
+    parser.add_argument("--convergence-window", type=_positive_int, default=10)
+    parser.add_argument("--convergence-patience", type=_positive_int, default=20,
+                        help="consecutive window comparisons below the Sigma threshold")
+    parser.add_argument("--sigma-lr-patience", type=_positive_int, default=100,
+                        help="halve learning rate after this many epochs without 10 percent Sigma-change improvement")
+    parser.add_argument("--min-lr", type=_positive_float, default=2.0e-5)
+    parser.add_argument("--energy-objective", choices=["total", "per_a"], default="total",
+                        help="minimize the total energy E (default) or E/A")
+    parser.add_argument("--energy-phase-epochs", type=_nonnegative_int, default=600,
+                        help="RHFB phase 1: energy-plateau learning-rate schedule before the Sigma phase")
+    parser.add_argument("--energy-plateau-kev", type=_positive_float, default=1.0,
+                        help="phase 1 halves the rate after 50 epochs without this total-energy gain")
+    parser.add_argument("--reset-lr", action="store_true",
+                        help="with --resume, restart learning-rate scheduling at --lr")
     parser.add_argument("--hidden", type=int, default=64)
     parser.add_argument("--depth", type=int, default=3)
     parser.add_argument("--radial-basis-size", type=int, default=16)
     parser.add_argument("--correction-scale", type=float, default=1.0e-2)
-    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--lr", type=_positive_float, default=None)
     parser.add_argument(
-        "--energy-weight", type=float, default=1.0e-2,
-        help="explicit RHF total-energy weight in the joint physics loss",
+        "--energy-weight", type=_nonnegative_float, default=2.0,
+        help="weight of the physical RHF energy objective; default objective follows the RHFB energy prescription",
     )
     parser.add_argument(
         "--stationarity-weight",
-        type=float,
-        default=1.0,
-        help="weight of the squared full-space RHF Euler-Lagrange residual",
+        type=_nonnegative_float,
+        default=0.0,
+        help="optional squared Euler-Lagrange residual weight; zero keeps it diagnostic only",
     )
     parser.add_argument("--grad-clip", type=float, default=10.0)
     parser.add_argument("--print-every", type=int, default=10)
@@ -43,10 +89,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--refresh-interval", type=int, default=0,
         help="must remain zero; subspace refresh is forbidden",
     )
-    parser.add_argument("--inverse-weight", type=float, default=1.0)
+    parser.add_argument("--inverse-weight", type=_nonnegative_float, default=10.0,
+                        help="no-sea branch barrier weight; inverse alignment and inverse-score variation are disabled")
     parser.add_argument(
         "--channel-balance-weight",
-        type=float,
+        type=_nonnegative_float,
         default=0.0,
         help="annealed optimizer preconditioner for kinetic/direct/Fock gradients",
     )
@@ -58,8 +105,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--branch-floor",
-        type=float,
-        default=1.0,
+        type=_positive_float,
+        default=0.5,
         help="strict inverse-Hamiltonian lower bound for occupied bound states",
     )
     parser.add_argument(
@@ -68,7 +115,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help=(
             "restrict occupied factors to the positive-energy space of the "
-            "current mean field (no-sea approximation); disabling it allows "
+            "preceding evaluated mean field (one-step-lag no-sea projection); disabling it allows "
             "variational collapse into the Dirac sea"
         ),
     )
@@ -109,6 +156,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--graph-offload-min-mib", type=float, default=1.0)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    parser.add_argument("--parametrization", choices=["network", "direct"], default="network",
+                        help="optimize the SiLU network (default) or the radial factors directly")
+    parser.add_argument("--mesh-spacing", type=float, default=0.1, help="radial step (fm)")
+    parser.add_argument("--box-radius", type=float, default=20.0, help="box radius (fm)")
     parser.add_argument(
         "--torch-threads", type=int, default=2,
         help="host intra-op threads; bounded by default to keep heavy PKA1 responsive",
@@ -118,7 +169,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.reset_lr and not args.resume:
+        parser.error("--reset-lr requires --resume")
+    if args.min_lr > (2.0e-3 if args.lr is None else args.lr):
+        parser.error("--min-lr must not exceed --lr")
     if (
         args.torch_threads < 1
         or args.checkpoint_every < 0
@@ -141,14 +197,18 @@ def main() -> None:
         raise RuntimeError("CUDA requested but unavailable")
     torch.set_default_dtype(torch.float64)
     case = NucleusCase(args.model, args.z, args.n, a)
-    backend = DensityMatrixRHFBackend(case, device=device)
+    backend = DensityMatrixRHFBackend(case, device=device, mesh_spacing=args.mesh_spacing,
+                                      box_radius=args.box_radius)
     config = RHFTrainingConfig(
         epochs=args.epochs,
         hidden=args.hidden,
         depth=args.depth,
         radial_basis_size=args.radial_basis_size,
         correction_scale=args.correction_scale,
-        learning_rate=1.0e-3 if args.lr is None else args.lr,
+        learning_rate=2.0e-3 if args.lr is None else args.lr,
+        energy_objective=args.energy_objective,
+        energy_phase_epochs=args.energy_phase_epochs,
+        energy_plateau_kev=args.energy_plateau_kev,
         energy_weight=args.energy_weight,
         stationarity_weight=args.stationarity_weight,
         grad_clip=args.grad_clip,
@@ -168,10 +228,19 @@ def main() -> None:
         initial_dilation_factor=args.initial_dilation_factor,
         initial_uniform_dilation=args.initial_uniform_dilation,
         no_sea_projection=args.no_sea_projection,
+        convergence_sigma_kev=args.converge_sigma_kev,
+        convergence_window=args.convergence_window,
+        convergence_patience=args.convergence_patience,
+        sigma_lr_patience=args.sigma_lr_patience,
+        min_lr=args.min_lr,
+        reset_lr=args.reset_lr,
+        parametrization=args.parametrization,
+        mesh_spacing=args.mesh_spacing,
+        box_radius=args.box_radius,
     )
     _, result = train_rhf(backend, config, args.out)
     print(
-        f"best {args.model} RHF no-CoM: E={result.energy_total_no_com:.8f} MeV, "
+        f"final {args.model} RHF no-CoM: E={result.energy_total_no_com:.8f} MeV, "
         f"E/A={result.energy_per_a_no_com:.8f} MeV",
         flush=True,
     )

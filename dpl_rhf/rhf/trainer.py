@@ -6,6 +6,8 @@ from contextlib import nullcontext
 from pathlib import Path
 import time
 import fcntl
+import json
+import math
 
 import numpy as np
 import torch
@@ -15,6 +17,7 @@ from dpl_rhf.io.outputs import ensure_out, write_history, write_json
 from dpl_rhf.models.density_matrix_net import DensityMatrixNet
 from dpl_rhf.rhf.backend import DensityMatrixRHFBackend, DensityMatrixRHFResult
 from dpl_rhf.rhf.disk_offload import SavedTensorDiskOffload, remove_stale_graph_directories
+from dpl_rhf.training.field_convergence import SigmaConvergenceTracker, SIGMA_FIELD_NAMES
 from dpl_rhf.training.inverse_hamiltonian import (
     dirac_sea_weight,
     inverse_hamiltonian_constraint,
@@ -24,20 +27,23 @@ from dpl_rhf.training.inverse_hamiltonian import (
 
 @dataclass(frozen=True)
 class RHFTrainingConfig:
-    epochs: int = 500
+    epochs: int = 10000
     hidden: int = 64
     depth: int = 3
     radial_basis_size: int = 16
     correction_scale: float = 1.0e-2
-    learning_rate: float = 1.0e-3
-    energy_weight: float = 1.0e-2
-    stationarity_weight: float | None = 1.0
+    learning_rate: float = 2.0e-3
+    energy_weight: float = 2.0
+    # "total" minimizes the total energy E (gradients A times those of E/A,
+    # so the gradient clip is scaled by A); "per_a" is the former E/A objective.
+    energy_objective: str = "total"
+    stationarity_weight: float | None = 0.0
     grad_clip: float = 10.0
     print_every: int = 10
     seed: int = 20260809
     refresh_interval: int = 0
-    inverse_weight: float = 1.0
-    branch_floor: float = 1.0
+    inverse_weight: float = 10.0
+    branch_floor: float = 0.5
     channel_balance_weight: float = 0.0
     channel_balance_epochs: int = 0
     checkpoint_every: int = 10
@@ -49,11 +55,39 @@ class RHFTrainingConfig:
     initial_dilation_factor: float = 1.0
     initial_uniform_dilation: float | None = None
     no_sea_projection: bool = True
+    convergence_sigma_kev: float = 10.0
+    convergence_window: int = 10
+    convergence_patience: int = 20
+    sigma_lr_patience: int = 100
+    min_lr: float = 2.0e-5
+    reset_lr: bool = False
+    # RHFB two-phase learning-rate schedule.  Phase 1 (epochs below
+    # energy_phase_epochs): halve the rate when the total energy has not
+    # improved by energy_plateau_kev for 50 epochs.  Phase 2: restart from
+    # learning_rate and halve on a stalled Sigma change; only phase 2 may stop
+    # on Sigma convergence.  Both phases share the min_lr floor.
+    energy_phase_epochs: int = 600
+    energy_plateau_kev: float = 1.0
+    # "network": SiLU network corrections; "direct": free radial-factor
+    # corrections (non-neural control with the same projection, QR, energy
+    # objective, schedule and stopping rule).
+    parametrization: str = "network"
+    mesh_spacing: float = 0.1
+    box_radius: float = 20.0
 
 
 def build_network(
     backend: DensityMatrixRHFBackend, config: RHFTrainingConfig
 ) -> DensityMatrixNet:
+    if config.parametrization == "direct":
+        from dpl_rhf.models.direct_factors import DirectFactorModel
+
+        return DirectFactorModel(
+            torch.as_tensor(backend.r, dtype=torch.float64, device=backend.device),
+            backend.block_specs,
+        ).to(backend.device)
+    if config.parametrization != "network":
+        raise ValueError(f"unknown parametrization {config.parametrization!r}")
     return DensityMatrixNet(
         torch.as_tensor(backend.r, dtype=torch.float64, device=backend.device),
         backend.block_specs,
@@ -100,6 +134,8 @@ def save_result(
     result: DensityMatrixRHFResult,
     config: RHFTrainingConfig,
     history: list[dict[str, float]],
+    convergence: dict | None = None,
+    timing: dict | None = None,
 ) -> None:
     arrays: dict[str, np.ndarray] = {"r": backend.r}
     arrays.update(
@@ -144,7 +180,15 @@ def save_result(
     summary = {
         "release_name": __release_name__,
         "version": __version__,
-        "solver": "density-matrix-neural-rhf",
+        "solver": "orbital-factor-energy-rhf",
+        "selection_metric": "physical_energy_total",
+        "exported_state": "last_evaluated",
+        "exported_epoch": int(history[-1]["epoch"]) if history else None,
+        "termination_status": "sigma_converged" if convergence and convergence["converged"] else "epoch_limit",
+        "convergence": convergence,
+        "timing": timing,
+        "stationary_solution_verified": False,
+        "ground_state_verified": False,
         "functional": backend.params.model,
         "nucleus": {"z": backend.case.z, "n": backend.case.n, "a": backend.case.a},
         "energy_total_no_com_mev": result.energy_total_no_com,
@@ -196,6 +240,8 @@ def save_result(
             "energy_weight": config.energy_weight,
             "stationarity_weight": config.stationarity_weight,
             "inverse_hamiltonian_weight": config.inverse_weight,
+            "inverse_alignment_weight": 0.0,
+            "inverse_variation_weight": 0.0,
             "initial_checkpoint": config.initial_checkpoint,
             "initial_dilation_factor": config.initial_dilation_factor,
             "initial_uniform_dilation": config.initial_uniform_dilation,
@@ -208,6 +254,9 @@ def save_result(
         {
             "model_state": network.state_dict(),
             "positive_projectors": network.positive_projectors,
+            "exported_state": "last_evaluated",
+            "epoch": int(history[-1]["epoch"]) if history else None,
+            "convergence": convergence,
             "config": asdict(config),
             "case": {
                 "model": backend.case.model,
@@ -239,6 +288,79 @@ def _current_positive_projectors(
     ).projectors
 
 
+def _sigma_fields_mev(backend, result) -> np.ndarray:
+    # Backend fields are fm^-1. The tracker excludes boundary nodes itself.
+    return np.stack([result.fields[name].detach().cpu().numpy()
+                     for name in SIGMA_FIELD_NAMES]) * backend.params.hbar_c
+
+
+def _synchronize(backend) -> None:
+    if backend.device.type == "cuda":
+        torch.cuda.synchronize(backend.device)
+
+
+def _sigma_learning_rate(optimizer, change, best, stale, config):
+    if change is None or config.sigma_lr_patience <= 0:
+        return best, stale
+    if change < 0.9 * best:
+        return change, 0
+    stale += 1
+    if stale >= config.sigma_lr_patience:
+        for group in optimizer.param_groups:
+            group["lr"] = max(0.5 * group["lr"], config.min_lr)
+        return change, 0
+    return best, stale
+
+
+def _restore_sigma_tracker(tracker, state, history, epoch, evaluated_state):
+    """Allow a threshold-only change, preserving fields and historical flags."""
+    previous = SigmaConvergenceTracker.from_state_dict(state)
+    if previous.window != tracker.window or previous.patience != tracker.patience:
+        raise ValueError("resume may change only the Sigma threshold, not window or patience")
+    if previous.threshold_kev == tracker.threshold_kev:
+        tracker.load_state_dict(state)
+        return None
+    updated = copy.deepcopy(state)
+    updated["config"] = tracker.config
+    streak = 0
+    status = "insufficient_history"
+    # The ring's updates count bounds how many saved observations use this window.
+    eligible = max(0, previous.updates - tracker.window)
+    if evaluated_state and len(history) >= previous.updates and history:
+        try:
+            if float(history[-1]["epoch"]) != epoch:
+                raise ValueError("checkpoint epoch does not match final history observation")
+            suffix = history[-eligible:] if eligible else []
+            if any(float(row["epoch"]) != epoch-len(suffix)+1+i
+                   for i, row in enumerate(suffix)):
+                raise ValueError("noncontiguous Sigma observation history")
+            changes = [float(row["sigma_window_change_kev"]) for row in suffix]
+            if any(not math.isfinite(change) or change < 0. for change in changes):
+                raise ValueError("invalid Sigma window change")
+            for change in reversed(changes):
+                if change >= tracker.threshold_kev:
+                    break
+                streak += 1
+            status = "recomputed_from_history"
+        except (KeyError, TypeError, ValueError, OverflowError):
+            streak = 0
+            status = "missing_or_invalid_history"
+    # Independently check the latest window against the preserved field ring.
+    if streak:
+        ring = updated["interior_fields_mev"]
+        actual = 1000.0 * float(np.max(np.abs(np.asarray(ring[-1])-np.asarray(ring[0]))))
+        recorded = float(history[-1]["sigma_window_change_kev"])
+        if not math.isclose(actual, recorded, rel_tol=1.e-9, abs_tol=1.e-9):
+            streak, status = 0, "history_ring_mismatch"
+    updated["streak"] = streak
+    tracker.load_state_dict(updated)
+    return {"epoch": epoch, "previous_threshold_kev": previous.threshold_kev,
+            "threshold_kev": tracker.threshold_kev, "window_epochs": tracker.window,
+            "consecutive_epochs_required": tracker.patience,
+            "effective_streak": streak, "reconstruction_status": status,
+            "historical_flags_preserved": True}
+
+
 def train_rhf(
     backend: DensityMatrixRHFBackend,
     config: RHFTrainingConfig,
@@ -248,6 +370,17 @@ def train_rhf(
         raise ValueError("epochs must be non-negative")
     if config.refresh_interval != 0:
         raise ValueError("the no-refresh solver requires refresh_interval=0")
+    if not math.isfinite(config.learning_rate) or not 0 < config.min_lr <= config.learning_rate:
+        raise ValueError("require 0 < min_lr <= learning_rate")
+    if config.sigma_lr_patience < 0:
+        raise ValueError("sigma_lr_patience must be nonnegative")
+    if config.energy_objective not in ("total", "per_a"):
+        raise ValueError(f"unknown energy objective {config.energy_objective!r}")
+    if config.energy_phase_epochs < 0:
+        raise ValueError("energy_phase_epochs must be nonnegative")
+    energy_scale = backend.case.a if config.energy_objective == "total" else 1.0
+    tracker = SigmaConvergenceTracker(config.convergence_sigma_kev,
+                                      config.convergence_window, config.convergence_patience)
     torch.manual_seed(config.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(config.seed)
@@ -273,8 +406,11 @@ def train_rhf(
     optimizer = torch.optim.Adam(
         network.parameters(), lr=config.learning_rate, weight_decay=0.0
     )
+    # Absolute threshold: a relative one is inverted for a negative energy.
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="min", factor=0.5, patience=50, threshold=1.0e-3
+        optimizer, mode="min", factor=0.5, patience=50,
+        threshold=1.0e-3 * config.energy_plateau_kev, threshold_mode="abs",
+        min_lr=config.min_lr,
     )
     history: list[dict[str, float]] = []
     best_monitor = float("inf")
@@ -283,7 +419,13 @@ def train_rhf(
     stationarity_reference: float | None = None
     energy_reference: float | None = None
     effective_stationarity_weight = config.stationarity_weight
-    start = time.time()
+    _synchronize(backend)
+    start = time.perf_counter()
+    wall_offset = 0.0
+    best_sigma_change, sigma_stale = float("inf"), 0
+    resume_observed = False
+    criterion_change = None
+    resume_recompute_seconds = 0.0
     start_epoch = 0
     inverse_linear_solves = 0
     training_checkpoint = out / "training_checkpoint.pt"
@@ -292,7 +434,9 @@ def train_rhf(
         removed = remove_stale_graph_directories(config.graph_offload_dir)
         if removed:
             print(f"removed {removed} stale RHF graph-cache directories", flush=True)
-    if config.resume and training_checkpoint.exists():
+    if config.resume and not training_checkpoint.exists():
+        raise FileNotFoundError(f"resume checkpoint does not exist: {training_checkpoint}")
+    if config.resume:
         saved = torch.load(
             training_checkpoint, map_location=backend.device, weights_only=False
         )
@@ -312,6 +456,23 @@ def train_rhf(
         energy_reference = saved.get("energy_reference")
         effective_stationarity_weight = saved["effective_stationarity_weight"]
         start_epoch = int(saved["next_epoch"])
+        inverse_linear_solves = int(saved.get("inverse_linear_solves", 0))
+        wall_offset = float(saved.get("training_wall_seconds", 0.0))
+        resume_observed = bool(saved.get("evaluated_state", False))
+        criterion_change = saved.get("criterion_change")
+        if saved.get("sigma_tracker") is not None:
+            changed = _restore_sigma_tracker(tracker, saved["sigma_tracker"], history,
+                                              start_epoch, resume_observed)
+            if changed is not None:
+                criterion_change = changed
+        best_sigma_change = float(saved.get("best_sigma_change", float("inf")))
+        sigma_stale = int(saved.get("sigma_stale", 0))
+        if config.reset_lr:
+            for group in optimizer.param_groups:
+                group["lr"] = config.learning_rate
+            best_sigma_change, sigma_stale = float("inf"), 0
+        if start_epoch > config.epochs:
+            raise ValueError("epoch safety cap precedes the checkpoint epoch")
         if config.no_sea_projection and saved.get("positive_projectors") is not None:
             network.set_positive_projectors(saved["positive_projectors"])
             best_projectors = saved.get("best_projectors")
@@ -328,6 +489,9 @@ def train_rhf(
             "channel_balance_weight": config.channel_balance_weight,
             "channel_balance_epochs": config.channel_balance_epochs,
             "no_sea_projection": config.no_sea_projection,
+            "energy_objective": config.energy_objective,
+            "inverse_alignment_weight": 0.0,
+            "inverse_variation_weight": 0.0,
         }
         if previous_objective != current_objective:
             # Selection objectives from different continuation stages are not
@@ -338,6 +502,11 @@ def train_rhf(
             best_projectors = network.positive_projectors
             stationarity_reference = None
             energy_reference = None
+            tracker = SigmaConvergenceTracker(config.convergence_sigma_kev,
+                                              config.convergence_window, config.convergence_patience)
+            best_sigma_change, sigma_stale = float("inf"), 0
+            if resume_observed:
+                raise ValueError("cannot change objective while resuming an evaluated checkpoint; use initial_checkpoint")
         print(f"resuming RHF training at epoch {start_epoch}", flush=True)
 
     if config.no_sea_projection and network.positive_projectors is None:
@@ -355,6 +524,38 @@ def train_rhf(
         )
     if best_projectors is None:
         best_projectors = network.positive_projectors
+
+    _synchronize(backend)
+    initialization_seconds = time.perf_counter() - start
+    epoch_start = time.perf_counter()
+
+    def checkpoint(epoch):
+        # Always save the evaluated state, not a post-update state ahead of history.
+        payload = {
+            "format": "rhf-orbital-sigma-v1", "evaluated_state": True,
+            "next_epoch": epoch, "model_state": network.state_dict(),
+            "optimizer_state": optimizer.state_dict(), "scheduler_state": scheduler.state_dict(),
+            "history": history, "best_monitor": best_monitor, "best_state": best_state,
+            "stationarity_reference": stationarity_reference, "energy_reference": energy_reference,
+            "effective_stationarity_weight": effective_stationarity_weight,
+            "refresh_phases": backend.refresh_phases,
+            "refresh_block_diagonalizations": backend.refresh_block_diagonalizations,
+            "objective_weights": {key: getattr(config, key) for key in (
+                "energy_weight", "stationarity_weight", "inverse_weight", "branch_floor",
+                "channel_balance_weight", "channel_balance_epochs", "no_sea_projection",
+                "energy_objective")},
+            "positive_projectors": network.positive_projectors, "best_projectors": best_projectors,
+            "sigma_tracker": tracker.state_dict(), "criterion_change": criterion_change,
+            "best_sigma_change": best_sigma_change,
+            "sigma_stale": sigma_stale, "inverse_linear_solves": inverse_linear_solves,
+            "training_wall_seconds": wall_offset + time.perf_counter() - start,
+            "config": asdict(config),
+            "case": {"model": backend.case.model, "z": backend.case.z, "n": backend.case.n, "a": backend.case.a},
+        }
+        payload["objective_weights"].update(inverse_alignment_weight=0.0, inverse_variation_weight=0.0)
+        temporary = training_checkpoint.with_suffix(".pt.tmp")
+        torch.save(payload, temporary)
+        temporary.replace(training_checkpoint)
 
     for epoch in range(start_epoch, config.epochs + 1):
         optimizer.zero_grad(set_to_none=True)
@@ -383,16 +584,17 @@ def train_rhf(
             with saved_tensor_context:
                 result = backend.evaluate(
                     network(),
-                    create_graph=epoch < config.epochs or effective_stationarity_weight is None,
+                    create_graph=(effective_stationarity_weight is None or effective_stationarity_weight != 0.0),
                 )
                 inverse = inverse_hamiltonian_constraint(
                     result.blocks,
                     result.hamiltonians,
                     _no_sea_shifts(backend),
                     branch_floor=config.branch_floor,
+                    alignment_weight=0.0, inverse_variation_weight=0.0,
                 )
                 inverse_linear_solves += inverse.solve_count
-                energy_per_a = result.energy_total_tensor / backend.case.a
+                energy_objective = result.energy_total_tensor * (energy_scale / backend.case.a)
                 # Expanded exactly as ||R_kin + R_D + R_E||^2 so the kinetic,
                 # Hartree and Fock Hamiltonians all remain explicit in the
                 # backward graph, including their physical interference.
@@ -416,7 +618,7 @@ def train_rhf(
             else:
                 channel_balance_scale = 0.0
             channel_gradient_norms: dict[str, torch.Tensor] = {}
-            balanced_channel_energy = torch.zeros_like(energy_per_a)
+            balanced_channel_energy = torch.zeros_like(energy_objective)
             if channel_balance_scale > 0.0:
                 for name, channel_energy in channel_energies.items():
                     gradients = torch.autograd.grad(
@@ -438,7 +640,7 @@ def train_rhf(
                     )
             if effective_stationarity_weight is None:
                 energy_gradients = torch.autograd.grad(
-                    energy_per_a, parameters, retain_graph=True, allow_unused=True
+                    energy_objective, parameters, retain_graph=True, allow_unused=True
                 )
                 stationarity_gradients = torch.autograd.grad(
                     stationarity_square, parameters, retain_graph=True, allow_unused=True
@@ -457,8 +659,9 @@ def train_rhf(
                     ).detach().cpu()
                 )
             loss = (
-                config.energy_weight * energy_per_a
-                + effective_stationarity_weight * stationarity_square
+                config.energy_weight * energy_objective
+                + (effective_stationarity_weight * stationarity_square
+                   if effective_stationarity_weight != 0.0 else 0.0)
                 + config.inverse_weight * inverse.loss
                 + channel_balance_scale * balanced_channel_energy
             )
@@ -516,41 +719,73 @@ def train_rhf(
                 ),
                 "refresh_count": backend.refresh_phases,
                 "learning_rate": optimizer.param_groups[0]["lr"],
-                "elapsed_seconds": time.time() - start,
+                "elapsed_seconds": wall_offset + time.perf_counter() - start,
             }
-            branch_violation = max(
-                0.0, config.branch_floor - row["minimum_branch_score"]
-            )
-            monitor = (
-                normalized_stationarity
-                + config.energy_weight
-                * (row["energy_per_a_no_com_mev"] - energy_reference)
-                + 1.0e3 * branch_violation**2
-                + 1.0e3 * sea_weight
-            )
+            # Residuals remain diagnostics; model selection follows physical energy.
+            monitor = row["energy_total_no_com_mev"]
             row["selection_objective"] = monitor
             row["energy_reference_mev_per_a"] = energy_reference
-            history.append(row)
-            if monitor < best_monitor and np.isfinite(monitor):
-                best_monitor = monitor
-                best_state = copy.deepcopy(network.state_dict())
-                best_projectors = epoch_projectors
-            if epoch % max(config.print_every, 1) == 0 or epoch == config.epochs:
-                print(
-                    f"epoch={epoch:5d} loss={row['loss']: .8f} "
-                    f"E/A={row['energy_per_a_no_com_mev']: .8f} "
-                    f"stationarity={row['stationarity_rms_mev']:.3e} MeV "
-                    f"w_H={row['stationarity_weight_mev_inverse']:.3e} "
-                    f"select={row['selection_objective']:.3e}",
-                    flush=True,
-                )
+            in_energy_phase = epoch < config.energy_phase_epochs
+            row["lr_phase"] = 1 if in_energy_phase else 2
+            repeated = resume_observed and epoch == start_epoch
+            if repeated:
+                if not history or int(history[-1]["epoch"]) != epoch:
+                    raise ValueError("evaluated resume checkpoint disagrees with history")
+                row = history[-1]
+                _synchronize(backend)
+                resume_recompute_seconds = time.perf_counter() - epoch_start
+            else:
+                row.update(tracker.update(_sigma_fields_mev(backend, result)))
+                row["sigma_threshold_kev"] = tracker.threshold_kev
+                row["sigma_converged_streak"] = tracker.streak
+                previous_energy = history[-1]["energy_total_no_com_mev"] if history else None
+                row["energy_step_change_kev"] = (1000.0 * abs(result.energy_total_no_com - previous_energy)
+                                                  if previous_energy is not None else None)
+                if epoch == config.energy_phase_epochs and epoch > 0:
+                    # Phase 2 restarts from the configured rate, as RHFB --reset-lr.
+                    for group in optimizer.param_groups:
+                        group["lr"] = config.learning_rate
+                    best_sigma_change, sigma_stale = float("inf"), 0
+                if not in_energy_phase:
+                    best_sigma_change, sigma_stale = _sigma_learning_rate(
+                        optimizer, row["sigma_window_change_kev"], best_sigma_change, sigma_stale, config)
+                row["learning_rate"] = optimizer.param_groups[0]["lr"]
+                _synchronize(backend)
+                row["seconds"] = time.perf_counter() - epoch_start
+                row["elapsed_seconds"] = wall_offset + time.perf_counter() - start
+                history.append(row)
+                if monitor < best_monitor and np.isfinite(monitor):
+                    best_monitor = monitor
+                    best_state = copy.deepcopy(network.state_dict())
+                    best_projectors = epoch_projectors
+            if criterion_change is not None and epoch == criterion_change["epoch"]:
+                # Add the new interpretation; retain original recorded criterion flags.
+                row["effective_sigma_threshold_kev"] = tracker.threshold_kev
+                row["effective_sigma_convergence_streak"] = tracker.streak
+                row["effective_sigma_converged"] = tracker.converged
+                row["sigma_criterion_changed_from_kev"] = criterion_change["previous_threshold_kev"]
+            converged = tracker.converged and not in_energy_phase
+            stopping = converged or epoch == config.epochs
+            if epoch % max(config.print_every, 1) == 0 or stopping:
+                change = row.get("sigma_window_change_kev")
+                sigma_text = "pending" if change is None else f"{change:.6f}"
+                print(f"epoch={epoch:5d} E={row['energy_total_no_com_mev']: .6f} "
+                      f"E/A={row['energy_per_a_no_com_mev']: .8f} "
+                      f"stationarity={row['stationarity_rms_mev']:.3e} MeV "
+                      f"dSigma={sigma_text} keV streak={tracker.streak} "
+                      f"lr={optimizer.param_groups[0]['lr']:.3e}", flush=True)
                 write_history(out / "history.csv", history)
-            if epoch == config.epochs:
+            if stopping or (config.checkpoint_every > 0 and epoch % config.checkpoint_every == 0):
+                checkpoint(epoch)
+            if stopping:
                 break
-            if backend.device.type == "cuda":
-                torch.cuda.empty_cache()
+            # The next row measures this update plus the resulting state evaluation.
+            _synchronize(backend)
+            epoch_start = time.perf_counter()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(network.parameters(), config.grad_clip)
+            torch.nn.utils.clip_grad_norm_(network.parameters(), config.grad_clip * energy_scale)
+            if in_energy_phase:
+                scheduler.step(monitor)
             optimizer.step()
             if config.no_sea_projection:
                 network.set_positive_projectors(no_sea.projectors)
@@ -565,39 +800,45 @@ def train_rhf(
                         f"read={read_gib:.2f} GiB",
                         flush=True,
                     )
-        scheduler.step(monitor)
-        if config.checkpoint_every > 0 and (epoch + 1) % config.checkpoint_every == 0:
-            payload = {
-                "next_epoch": epoch + 1,
-                "model_state": network.state_dict(),
-                "optimizer_state": optimizer.state_dict(),
-                "scheduler_state": scheduler.state_dict(),
-                "history": history,
-                "best_monitor": best_monitor,
-                "best_state": best_state,
-                "stationarity_reference": stationarity_reference,
-                "energy_reference": energy_reference,
-                "effective_stationarity_weight": effective_stationarity_weight,
-                "refresh_phases": backend.refresh_phases,
-                "refresh_block_diagonalizations": backend.refresh_block_diagonalizations,
-                "objective_weights": {
-                    "energy_weight": config.energy_weight,
-                    "stationarity_weight": config.stationarity_weight,
-                    "inverse_weight": config.inverse_weight,
-                    "branch_floor": config.branch_floor,
-                    "channel_balance_weight": config.channel_balance_weight,
-                    "channel_balance_epochs": config.channel_balance_epochs,
-                    "no_sea_projection": config.no_sea_projection,
-                },
-                "positive_projectors": network.positive_projectors,
-                "best_projectors": best_projectors,
-            }
-            temporary = training_checkpoint.with_suffix(".pt.tmp")
-            torch.save(payload, temporary)
-            temporary.replace(training_checkpoint)
+        # Sigma plateau scheduling was applied once when observing this state.
+        # Recomputed resume observations never advance its counter a second time.
 
-    _load_network_state(network, best_state)
-    network.set_positive_projectors(best_projectors)
-    final_result = backend.evaluate(network(), create_graph=False)
-    save_result(out, backend, network, final_result, config, history)
+    _synchronize(backend)
+    training_wall_seconds = wall_offset + time.perf_counter() - start
+    final_result = result  # Exact last state whose Sigma window was measured.
+    convergence = {
+        "criterion": "maximum local Sigma +/- change over n,p and interior nodes",
+        "scope": "iteration_stability_not_reference_error_or_stationarity",
+        "threshold_kev": config.convergence_sigma_kev,
+        "criterion_change": criterion_change,
+        "window_epochs": config.convergence_window,
+        "consecutive_epochs_required": config.convergence_patience,
+        "converged": tracker.converged and int(history[-1]["epoch"]) >= config.energy_phase_epochs,
+        "final_change_kev": history[-1].get("sigma_window_change_kev"),
+        "consecutive_epochs": tracker.streak,
+        "epochs_completed": int(history[-1]["epoch"]),
+        "sigma_lr_patience": config.sigma_lr_patience,
+        "energy_objective": config.energy_objective,
+        "lr_schedule": {"initial_learning_rate": config.learning_rate,
+                        "energy_phase_epochs": config.energy_phase_epochs,
+                        "energy_plateau_kev": config.energy_plateau_kev,
+                        "energy_plateau_patience": 50, "min_lr": config.min_lr},
+        "final_learning_rate": optimizer.param_groups[0]["lr"],
+    }
+    timing = {"training_wall_seconds": training_wall_seconds,
+              "initialization_seconds_this_session": initialization_seconds,
+              "resume_recompute_seconds_this_session": resume_recompute_seconds,
+              "recorded_state_seconds": sum(float(row.get("seconds", 0.)) for row in history),
+              "state_seconds_scope": "initial forward at epoch 0; previous optimizer update plus current evaluation thereafter; excludes checkpoint IO",
+              "wall_scope": "accumulated active process time including initialization and checkpoint IO; excludes pauses and final export"}
+    export_start = time.perf_counter()
+    save_result(out, backend, network, final_result, config, history, convergence, timing)
+    _synchronize(backend)
+    timing["export_seconds"] = time.perf_counter() - export_start
+    summary_path = out / "summary.json"
+    summary = json.loads(summary_path.read_text())
+    summary["timing"] = timing
+    write_json(summary_path, summary)
+    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    lock_file.close()
     return network, final_result
